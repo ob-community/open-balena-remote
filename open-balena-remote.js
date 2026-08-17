@@ -1,13 +1,21 @@
 // TO DO: replace balena-cli with direct https proxy
-
+//
 // Fork changes (upstream: ob-community/open-balena-remote): single-hostname operation
 // behind a reverse proxy. Sessions are multiplexed via a random /s/<token>/ path prefix
 // instead of client-facing proxy ports (10000-10009 remain pod-internal). See README.
+//
+// Security model (2026-08 hardening, see SECURITY-REVIEW.md):
+// - the initial handler is UNAUTHENTICATED by design; the caller must present a valid
+//   balena apiKey or JWT (they are the credential). Everything else is rejected.
+// - all external child processes are spawned with explicit ARGV arrays — never through
+//   a shell — and every query parameter is validated before use.
+// - per-IP rate limiting + global session cap mitigate brute force / resource abuse.
 
 const express = require("express");
 const URLSearchParams = require("url").URLSearchParams;
 const cookieParser = require("cookie-parser");
-const { spawn, execSync } = require("child_process");
+const { spawn, execFileSync } = require("child_process");
+const { createHash } = require("crypto");
 const { createProxyMiddleware } = require("http-proxy-middleware");
 const portfinder = require("portfinder");
 const schedule = require("node-schedule");
@@ -21,15 +29,120 @@ require('dotenv').config()
 
 const DEBUG = false;
 
-// port and host that base instance listens on
-const PORT = 10000;
+// port and host that base instance listens on (overridable for tests)
+const PORT = parseInt(process.env.PORT || "10000", 10);
 const HOST = "0.0.0.0";
-const START_PROXY_PORT = 10001;
-const END_PROXY_PORT = 10009;
-// session cookie signing secret; override via COOKIE_SECRET env (deployment supplies a strong random value)
-const COOKIE_SECRET = process.env.COOKIE_SECRET || "bFzjy5TSpypevdWljWspkAqxl8QQSTLG";
+const START_PROXY_PORT = parseInt(process.env.START_PROXY_PORT || "10001", 10);
+const END_PROXY_PORT = parseInt(process.env.END_PROXY_PORT || "10009", 10);
+// child-process port ranges (overridable for tests / constrained environments)
+const TUNNEL_PORT_START = parseInt(process.env.TUNNEL_PORT_START || "20000", 10);
+const TUNNEL_PORT_STOP = parseInt(process.env.TUNNEL_PORT_STOP || "29999", 10);
+const SERVER_PORT_START = parseInt(process.env.SERVER_PORT_START || "30000", 10);
+const SERVER_PORT_STOP = parseInt(process.env.SERVER_PORT_STOP || "39999", 10);
+// balena CLI binary; overridable so tests can substitute a harmless stub
+const BALENA_BIN = process.env.BALENA_BIN || "/usr/bin/balena";
+// websockify binary
+const WEBSOCKIFY_BIN = process.env.WEBSOCKIFY_BIN || "/usr/local/bin/websockify";
+// rate limit (session creations) per client IP per minute, and global session cap
+const RATE_LIMIT_PER_MIN = parseInt(process.env.RATE_LIMIT_PER_MIN || "10", 10);
+const MAX_SESSIONS = parseInt(process.env.MAX_SESSIONS || "64", 10);
+
+// session cookie signing secret. The deployment must supply a strong random value via
+// COOKIE_SECRET; if unset we generate a random one for this process (sessions are
+// in-memory, so a per-boot secret breaks nothing) and warn loudly.
+const COOKIE_SECRET = process.env.COOKIE_SECRET || (() => {
+  console.warn("WARNING: COOKIE_SECRET not set — using an ephemeral random secret (all sessions invalidate on restart). Set the env variable!");
+  return uuid.v4() + uuid.v4();
+})();
 const COOKIE_PREFIX = "remote.";
 const ERROR_PATH = "/error.html";
+
+// ---------------------------------------------------------------------------
+// Input validation — every query parameter consumed below has a whitelist.
+// ---------------------------------------------------------------------------
+const UUID_RE = /^[0-9a-f]{7,62}$/i;              // balena device uuid (short or full, hex)
+const IDENT_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/; // usernames, container names
+const SESSION_DIR_RE = /^\/tmp\/[0-9a-f-]{10,60}$/;
+
+function validPort(p) {
+  if (typeof p !== "number" && typeof p !== "string") return false;
+  const s = String(p); // strict: no trim — query params must be exact
+  if (!/^[0-9]+$/.test(s)) return false; // digits only — no hex/sign/whitespace tricks
+  const n = parseInt(s, 10);
+  return n >= 1 && n <= 65535;
+}
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function validateSessionRequest(query) {
+  if (!query.service || !routes[query.service]) {
+    throw new HttpError(400, "Unknown service");
+  }
+  if (!query.uuid || !UUID_RE.test(query.uuid)) {
+    throw new HttpError(400, "Invalid device uuid");
+  }
+  if (!query.jwt && !query.apiKey) {
+    throw new HttpError(400, "At least one of jwt or apiKey must be specified");
+  }
+  if (query.apiKey != null && (typeof query.apiKey !== "string" || query.apiKey.length < 8 || query.apiKey.length > 4096)) {
+    throw new HttpError(400, "Invalid apiKey");
+  }
+  if (query.jwt != null && (typeof query.jwt !== "string" || query.jwt.length < 8 || query.jwt.length > 8192)) {
+    throw new HttpError(400, "Invalid jwt");
+  }
+  const remotePort = routes[query.service].remotePort ? routes[query.service].remotePort : query.port;
+  if (!remotePort || !validPort(remotePort)) {
+    throw new HttpError(400, "Port must be a valid integer between 1 and 65535");
+  }
+  if (query.username && !IDENT_RE.test(query.username)) {
+    throw new HttpError(400, "Invalid username");
+  }
+  if (query.container && !IDENT_RE.test(query.container)) {
+    throw new HttpError(400, "Invalid container name");
+  }
+  if (query.privateKey != null && (typeof query.privateKey !== "string" || query.privateKey.length > 65536)) {
+    throw new HttpError(400, "Invalid privateKey");
+  }
+  if (query.protocol && !/^(https?)$/.test(query.protocol)) {
+    throw new HttpError(400, "Invalid protocol");
+  }
+  if (query.ttlSecs != null && query.ttlSecs !== "" && !(Number.isInteger(parseInt(query.ttlSecs, 10)) && parseInt(query.ttlSecs, 10) >= 60 && parseInt(query.ttlSecs, 10) <= 86400)) {
+    throw new HttpError(400, "Invalid ttlSecs (60..86400)");
+  }
+  return remotePort;
+}
+
+// ---------------------------------------------------------------------------
+// Rate limiting — fixed window per client IP (no external dependencies).
+// ---------------------------------------------------------------------------
+const rateBuckets = new Map(); // ip -> { windowStart, count }
+function rateLimitKey(req) {
+  const fwd = req.headers["x-forwarded-for"];
+  if (typeof fwd === "string" && fwd.length > 0) return fwd.split(",")[0].trim();
+  return req.socket.remoteAddress || "unknown";
+}
+function rateLimitCheck(ip) {
+  const now = Date.now();
+  let bucket = rateBuckets.get(ip);
+  if (!bucket || now - bucket.windowStart >= 60 * 1000) {
+    bucket = { windowStart: now, count: 0 };
+    rateBuckets.set(ip, bucket);
+    if (rateBuckets.size > 10000) rateBuckets.clear(); // crude memory guard
+  }
+  bucket.count += 1;
+  return bucket.count <= RATE_LIMIT_PER_MIN;
+}
+setInterval(() => {
+  const cutoff = Date.now() - 2 * 60 * 1000;
+  for (const [ip, bucket] of rateBuckets) {
+    if (bucket.windowStart < cutoff) rateBuckets.delete(ip);
+  }
+}, 5 * 60 * 1000).unref();
 
 const routes = {
   "tunnel": {
@@ -37,7 +150,7 @@ const routes = {
   },
   "vnc": {
     "remotePort": 5900,
-    "serverCmd": "/usr/local/bin/websockify --web /usr/share/novnc_root localPort 127.0.0.1:tunnelPort",
+    "serverCmd": "websockify",
     "serverPath": "/novnc/vnc.html?autoconnect=true&reconnect=true&reconnect_delay=10",
     "route": "http://127.0.0.1:server",
   },
@@ -48,12 +161,8 @@ const routes = {
   },
 }
 
-const loginCmd = "/usr/bin/balena login --token apiKey"
-const tunnelCmd = "/usr/bin/balena tunnel uuid -p remotePort:127.0.0.1:localPort"
-const killCmd = "kill -9 pid"
-
 const sessionStore = new MemoryStore({
-  checkPeriod: 24 * 60 * 60 * 1000, // prune expired sessions every 24h (TODO: find a way to have this trigger cleanup just incase)
+  checkPeriod: 24 * 60 * 60 * 1000, // prune expired sessions every 24h
 });
 const sessionStoreAll = util.promisify(sessionStore.all.bind(sessionStore));
 const sessionStoreSet = util.promisify(sessionStore.set.bind(sessionStore));
@@ -63,7 +172,7 @@ const sessionStoreDestroy = util.promisify(sessionStore.destroy.bind(sessionStor
 const sessionParams = {
   secret: COOKIE_SECRET,
   saveUninitialized: false,
-  cookie: {path: "/", httpOnly: true, secure: process.env.HOST_MODE === "secure", sameSite: "None", signed: true, maxAge: 6 * 60 * 60 * 1000}, // six hour session max 6 * 60 * 60 * 1000
+  cookie: {path: "/", httpOnly: true, secure: process.env.HOST_MODE === "secure", sameSite: "None", signed: true, maxAge: 6 * 60 * 60 * 1000}, // six hour session max
   resave: false,
   store: sessionStore,
   unset: "destroy",
@@ -85,14 +194,30 @@ async function initialRequestHandler (req, res, next) {
       if (req.query.sessionID && await sessionStoreGet(req.query.sessionID)) {
         if (DEBUG) console.log("Received request to delete session: " + req.query.sessionID);
         cleanupSession.bind({"sessionID": req.query.sessionID})();
-        res.sendStatus(200).end(); 
+        res.sendStatus(200).end();
+      } else {
+        // unknown session: don't hang the request
+        res.sendStatus(404).end();
       }
       break;
     default:
       if (routes[req.query.service]) {
+        var sessionID;
         try {
-            // create new session in session store
-          var sessionID = await startSession();
+          if (!rateLimitCheck(rateLimitKey(req))) {
+            throw new HttpError(429, "Rate limit exceeded, try again later");
+          }
+          // global session cap (protects tunnel ports 20000-39999, /tmp, process table)
+          var activeSessions = Object.keys(await sessionStoreAll());
+          if (activeSessions.length >= MAX_SESSIONS) {
+            throw new HttpError(429, "Session limit reached, try again later");
+          }
+
+          // validate ALL inputs before doing anything with them
+          var remotePort = validateSessionRequest(req.query);
+
+          // create new session in session store
+          sessionID = await startSession();
           // set active service
           var sessionData = { activeService: req.query.service };
           await updateSession(sessionID, sessionData);
@@ -108,46 +233,33 @@ async function initialRequestHandler (req, res, next) {
           if (!(fs.existsSync(sessionData.sessionDir))) {
               fs.mkdirSync(sessionData.sessionDir);
           }
-          if (!req.query.jwt && !req.query.apiKey) {
-            throw "At least one of jwt or apiKey must be specified";
-          }
           if (req.query.jwt) {
             // save provided JWT to session folder
             fs.writeFileSync(`${sessionData.sessionDir}/token`, req.query.jwt);
           } else {
-            // otherwise log in to openbalena using apiKey to get jwt
-            await executeCommand(loginCmd, { 
-              apiKey: req.query.apiKey 
-            }, {BALENARC_DATA_DIRECTORY: sessionData.sessionDir}, false);
+            // otherwise log in to openbalena using apiKey to get jwt (argv array — no shell)
+            await runForeground([BALENA_BIN, "login", "--token", req.query.apiKey], {
+              BALENARC_DATA_DIRECTORY: sessionData.sessionDir
+            });
           }
-          // get remote port
-          var remotePort = routes[req.query.service].remotePort ? routes[req.query.service].remotePort : req.query.port;
-          if (!remotePort) { throw "Port must be provided to tunnel" }
-          // open vpn tunnel via balena-cli
-          sessionData.tunnel = { port: await portfinder.getPortPromise({ port: 20000, stopPort: 29999 }) };
-          sessionData.tunnel.pid = await executeCommand(tunnelCmd, {
-            uuid: req.query.uuid, 
-            remotePort: remotePort,
-            localPort: sessionData.tunnel.port,
-            tunnelID: sessionData.tunnel.id
-            }, {BALENARC_DATA_DIRECTORY: sessionData.sessionDir}, true);
+          // open vpn tunnel via balena-cli (argv array — no shell)
+          sessionData.tunnel = { port: await portfinder.getPortPromise({ port: TUNNEL_PORT_START, stopPort: TUNNEL_PORT_STOP }) };
+          sessionData.tunnel.pid = await runBackground([BALENA_BIN, "tunnel", req.query.uuid, "-p", `${remotePort}:127.0.0.1:${sessionData.tunnel.port}`], {
+            BALENARC_DATA_DIRECTORY: sessionData.sessionDir
+          });
           await updateSession(sessionID, sessionData);
           var portOpen = await waitPort({ host: "127.0.0.1", port: sessionData.tunnel.port, timeout: 10 * 1000 });
-          if (!portOpen) { throw "Unable to open VPN tunnel" };
+          if (!portOpen || !portOpen.open) { throw new HttpError(502, "Unable to open VPN tunnel"); }; // waitPort returns {open}, not a boolean
           if (DEBUG) console.log("Opened VPN tunnel from 127.0.0.1:" + sessionData.tunnel.port + " to remote device " + req.query.uuid + ":" + remotePort + " with PID " + sessionData.tunnel.pid);
           var redirect = req.protocol + "://" + req.headers.host.split(":")[0] + "/s/" + sessionData.pathToken;
           // if necessary to start custom server to faciltate request, do so
-          if (routes[req.query.service].serverCmd) {
-            sessionData.server = { port: await portfinder.getPortPromise({ port: 30000, stopPort: 39999 }) };
-            sessionData.server.pid = await executeCommand(routes[req.query.service].serverCmd, {
-              localPort: sessionData.server.port,
-              remotePort: remotePort,
-              tunnelPort: sessionData.tunnel.port,
-            }, {}, true);
+          if (routes[req.query.service].serverCmd === "websockify") {
+            sessionData.server = { port: await portfinder.getPortPromise({ port: SERVER_PORT_START, stopPort: SERVER_PORT_STOP }) };
+            sessionData.server.pid = await runBackground([WEBSOCKIFY_BIN, "--web", "/usr/share/novnc_root", String(sessionData.server.port), `127.0.0.1:${sessionData.tunnel.port}`], {});
             await updateSession(sessionID, sessionData);
             portOpen = await waitPort({host: "127.0.0.1", port: sessionData.server.port, timeout: 10 * 1000});
-            if (!portOpen) { throw "Unable to start server" };
-            if (DEBUG) console.log(sessionData.server.port == "" ? "No server was started as this is a proxy request only" : "Started server at 127.0.0.1:" + sessionData.server.port + " with PID " + sessionData.server.pid);
+            if (!portOpen || !portOpen.open) { throw new HttpError(502, "Unable to start server"); };
+            if (DEBUG) console.log("Started server at 127.0.0.1:" + sessionData.server.port + " with PID " + sessionData.server.pid);
           }
           // if routing via server instead of directly to target, generate route path using serverPath
           if (routes[req.query.service].serverPath) {
@@ -170,10 +282,10 @@ async function initialRequestHandler (req, res, next) {
             ["service", "apiKey", "uuid", "container", "port", "protocol"].forEach(item => delete req.query[item]);
             redirect += req._parsedUrl.pathname + "?" + (new URLSearchParams(req.query)).toString();
           }
-          var cookieParams = sessionParams.cookie;
+          var cookieParams = JSON.parse(JSON.stringify(sessionParams.cookie));
           // override cookie / session expiry if ttlSecs provided
           if (req.query.ttlSecs) {
-            cookieParams.maxAge = parseInt(req.query.ttlSecs) * 1000;
+            cookieParams.maxAge = parseInt(req.query.ttlSecs, 10) * 1000;
           }
           // set cookie with new session ID
           res.cookie(COOKIE_PREFIX + sessionData.proxyPort, sessionID, cookieParams);
@@ -183,10 +295,15 @@ async function initialRequestHandler (req, res, next) {
           scheduledCleanups[sessionID] = schedule.scheduleJob(scheduledCleanupDate, cleanupSession.bind({"sessionID": sessionID}));
           // finally, redirect!
           if (DEBUG) console.log("Redirecting to path: " + redirect);
+          res.set("Cache-Control", "no-store");
           res.render("iframe", { iframe_source: redirect, sessionID: sessionID });
         } catch (err) {
+          // clean up any half-created session artifacts before surfacing the error
+          if (sessionID) {
+            try { cleanupSession.bind({"sessionID": sessionID})(); } catch (e) { if (DEBUG) console.log(e); }
+          }
           // pass error to error response handler downstream
-          next(err);
+          next(err instanceof HttpError ? err : new HttpError(502, "Session setup failed"));
         }
       } else {
         next();
@@ -240,7 +357,7 @@ const proxyMiddlewareConfig = {
       return req.proxySession.data[matched] ? req.proxySession.data[matched].port : "";
     });
     // finally, route!
-    if (DEBUG) console.log("Proxying request to server " + route);
+    if (DEBUG) console.log("Proxing request to server " + route);
     return route;
   },
   onProxyReq: (proxyReq, req, res, options) => {
@@ -250,7 +367,7 @@ const proxyMiddlewareConfig = {
   onProxyReqWs: (proxyReq, req, socket, options, head) => {
     // strip the single-host path token prefix so the target sees its native path
     proxyReq.path = stripPathTokenPrefix(proxyReq.path);
-    if (!req.proxySession.data) {
+    if (!req.proxySession || !req.proxySession.data) {
       // downgrade to HTTP request to be subsequently killed
       proxyReq.path = "";
       proxyReq.removeHeader("Upgrade");
@@ -261,28 +378,46 @@ const proxyMiddlewareConfig = {
 
 async function errorResponseHandler (err, req, res, next) {
   if (DEBUG) console.log(err);
+  res.status(err && err.status ? err.status : 500);
+  res.set("Cache-Control", "no-store");
   res.render("iframe", { iframe_source: ERROR_PATH, sessionID: "" });
 }
 
-// Helper function to execute command and return port and PID (returned from shell script)
-async function executeCommand(cmd, params, envs, background) {
-  // replace variables in command using keys from params
-  var re = new RegExp(Object.keys(params).join('|'), 'g');
-  cmd = cmd.replace(re, match => params[match]);
-  if (DEBUG) console.log("Executing command: " + cmd);
-  // if executing in background, run as spawn to return child process with pid
-  if (background) {
-    var child = spawn(cmd.split(" ")[0], cmd.split(" ").slice(1), { env: { ...process.env, ...envs } });
-    if (DEBUG) {
-      child.stdout.on('data', (data) => { console.log('stdout: ' + data) });
-      child.stderr.on('data', (data) => { console.log('stderr: ' + data) });
-    }
-    child.on("close", cleanupPid.bind(child));
-    return child.pid;
-  // if executing in foreground, run as execSync
-  } else {
-    var result = execSync(cmd, { env: { ...process.env, ...envs } });
-    if (DEBUG) console.log(result.toString("utf8"));
+// ---------------------------------------------------------------------------
+// Child-process helpers. SECURITY: never invoke a shell; commands and all
+// arguments are passed as an explicit ARGV array. Parameters were validated
+// upstream (see validateSessionRequest).
+// ---------------------------------------------------------------------------
+function mergeEnv(envs) {
+  return { ...process.env, ...envs };
+}
+
+async function runForeground(argv, envs) {
+  if (DEBUG) console.log("Executing (foreground): " + argv.join(" ").replace(/(--token\s+)\S+/, "$1<redacted>"));
+  try {
+    return execFileSync(argv[0], argv.slice(1), { env: mergeEnv(envs) });
+  } catch (err) {
+    throw new HttpError(502, `Command failed: ${argv[0]}`);
+  }
+}
+
+async function runBackground(argv, envs) {
+  if (DEBUG) console.log("Executing (background): " + argv.join(" "));
+  var child = spawn(argv[0], argv.slice(1), { env: mergeEnv(envs) });
+  if (DEBUG) {
+    child.stdout.on('data', (data) => { console.log('stdout: ' + data) });
+    child.stderr.on('data', (data) => { console.log('stderr: ' + data) });
+  }
+  child.on("close", cleanupPid.bind(child));
+  return child.pid;
+}
+
+async function killPid(pid) {
+  if (!pid || !Number.isInteger(pid)) return; // defensive: nothing to kill
+  try {
+    execFileSync("kill", ["-9", String(pid)], { env: process.env, stdio: ["ignore", "ignore", "ignore"] });
+  } catch (err) {
+    if (DEBUG) console.log(`kill ${pid}: already gone`);
   }
 }
 
@@ -314,7 +449,7 @@ async function getSessionData(reqHeaders) {
 async function getProxyPort(cookies) {
   var cookiesArr = [];
   // get port # and expiry date for each currently used cookie (session)
-  for (cookieName of Object.keys(cookies)) {
+  for (let cookieName of Object.keys(cookies)) {
     var port = cookieName.split(".")[1];
     var session = await sessionStoreGet(cookies[cookieName]);
     if (session) {
@@ -342,8 +477,8 @@ async function getProxyPort(cookies) {
 
 // Helper function to manually start a session and save it in memorystore
 async function startSession() {
-  // generate sessionID
-  var sessionID = uuid.v1();
+  // generate sessionID — v4 (random): v1 is time/MAC-based and predictable
+  var sessionID = uuid.v4();
   var newCookie = JSON.parse(JSON.stringify(sessionParams.cookie));
   // populate originalMaxAge and expires which are needed by memorystore, remove maxAge
   newCookie.originalMaxAge = newCookie.maxAge;
@@ -364,11 +499,18 @@ async function updateSession(sessionID, sessionData) {
 // Helper function to start a new express / proxy server
 async function startProxy(proxyPort, initialHandler) {
   var newApp = express();
-  var proxySessionParams = sessionParams;
+  // clone params per server — do not mutate the shared object (cookie name differs per port)
+  var proxySessionParams = { ...sessionParams, cookie: { ...sessionParams.cookie } }; // keep store ref — JSON clone would drop it
   // set appropriate prefix for session cookie based on port
   proxySessionParams.name = COOKIE_PREFIX + proxyPort;
   newApp.set("trust proxy", 1);
   newApp.set("view engine", "pug");
+  // baseline security headers (iframe embedding by the admin UI stays possible by design)
+  newApp.use((req, res, next) => {
+    res.setHeader("Referrer-Policy", "no-referrer"); // session URLs carry tokens/jwts
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    next();
+  });
   newApp.use(session(proxySessionParams));
   newApp.use(cookieParser(COOKIE_SECRET));
   newApp.use(express.static("html"));
@@ -416,12 +558,16 @@ async function cleanupSession() {
         delete pathTokenIndex[sessionData.pathToken];
       }
       // kill tunnel and server processes; ignore errors on killing (aready killed)
-      try { await executeCommand(killCmd, {pid: sessionData.tunnel.pid}, {}, false); } catch {};
-      if (sessionData.server) {
-        try { await executeCommand(killCmd, {pid: sessionData.server.pid}, {}, false); } catch {};
+      if (sessionData && sessionData.tunnel) {
+        await killPid(sessionData.tunnel.pid);
+      }
+      if (sessionData && sessionData.server) {
+        await killPid(sessionData.server.pid);
       }
       // remove session folder
-      fs.rmSync(sessionData.sessionDir, { recursive: true, force: true });
+      if (sessionData && sessionData.sessionDir && SESSION_DIR_RE.test(sessionData.sessionDir)) {
+        fs.rmSync(sessionData.sessionDir, { recursive: true, force: true });
+      }
       // remove session data from memory store
       if (DEBUG) console.log("Destroying session in memory store");
       await sessionStoreDestroy(this.sessionID);
@@ -438,15 +584,40 @@ async function cleanupSession() {
   }
 }
 
-startProxy(PORT, true);
-var i = START_PROXY_PORT;
-while (i <= END_PROXY_PORT) { startProxy(i++, false); };
+// ---------------------------------------------------------------------------
+// Entry point + test exports
+// ---------------------------------------------------------------------------
+if (require.main === module) {
+  startProxy(PORT, true);
+  var startIdx = START_PROXY_PORT;
+  while (startIdx <= END_PROXY_PORT) { startProxy(startIdx++, false); };
 
-// handle possible memory leak per https://github.com/nodejs/node/issues/42154
-process.on('uncaughtException', (error, origin) => {
-  if (error?.code === 'ECONNRESET') return;
-  console.error('UNCAUGHT EXCEPTION');
-  console.error(error);
-  console.error(origin);
-  process.exit(1);
-});
+  // handle possible memory leak per https://github.com/nodejs/node/issues/42154
+  process.on('uncaughtException', (error, origin) => {
+    if (error?.code === 'ECONNRESET') return;
+    console.error('UNCAUGHT EXCEPTION');
+    console.error(error);
+    console.error(origin);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  validateSessionRequest,
+  validPort,
+  UUID_RE,
+  IDENT_RE,
+  SESSION_DIR_RE,
+  PATH_TOKEN_REGEX,
+  stripPathTokenPrefix,
+  rateLimitCheck,
+  rateLimitKey,
+  HttpError,
+  startSession,
+  sessionStore,
+  sessionStoreAll,
+  sessionStoreGet,
+  cleanupSession,
+  COOKIE_PREFIX,
+};
+

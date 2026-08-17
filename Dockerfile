@@ -1,4 +1,4 @@
-FROM debian:bullseye as build
+FROM debian:bullseye AS build
 
 # Build ttyd from source
 RUN apt-get update && apt-get install -y build-essential cmake git libjson-c-dev libwebsockets-dev && \
@@ -42,7 +42,7 @@ RUN apt-get update && apt-get install -y \
   rm -rf /var/lib/apt/lists/*
 
 # Install balena-cli
-ENV BALENA_CLI_VERSION 15.2.3
+ENV BALENA_CLI_VERSION=15.2.3
 RUN curl -sSL https://github.com/balena-io/balena-cli/releases/download/v$BALENA_CLI_VERSION/balena-cli-v$BALENA_CLI_VERSION-linux-x64-standalone.zip > balena-cli.zip && \
   unzip balena-cli.zip && \
   mv balena-cli/* /usr/bin && \
@@ -73,16 +73,24 @@ COPY --from=build /usr/local/bin/ttyd /usr/local/bin
 COPY --from=build /usr/local/share/man/man1/ttyd.1 /usr/local/share/man/man1
 
 COPY open-balena-remote.js ./
-COPY package.json ./
+COPY package.json package-lock.json ./
 COPY html ./html
 COPY views ./views
 
-RUN npm install --silent
+# reproducible install from the committed lockfile (no semver drift at build time)
+RUN npm ci --omit=dev --silent && npm cache clean --force
 
 COPY scripts ./scripts
 
 RUN chmod +x scripts/*
-
 COPY start.sh ./
+
+# dedicated unprivileged user (debian has no 'node' user)
+RUN useradd --system --create-home --uid 1000 appuser && chown -R appuser:appuser /usr/src/app
+
+# drop privileges: nothing here needs root (session dirs live in /tmp, CLI state
+# is redirected via BALENARC_DATA_DIRECTORY, all ports >1024)
+USER appuser
+ENV NODE_ENV=production
 
 CMD ["bash", "start.sh"]

@@ -5,19 +5,23 @@
   "author": "David Caputo <dcaput@harmoni.io>",
   "main": "open-balena-remote.js",
   "scripts": {
-    "start": "node open-balena-remote.js"
+    "start": "node open-balena-remote.js",
+    "test": "node --test test/"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "dependencies": {
-    "cookie-parser": "^1.4.6",
-    "dotenv": "^16.0.0",
-    "express": "^4.16.1",
-    "express-session": "^1.17.2",
-    "http-proxy-middleware": "^2.0.1",
-    "memorystore": "^1.6.6",
-    "node-schedule": "^2.1.0",
-    "portfinder": "^1.0.28",
-    "pug": "^3.0.2",
-    "uuid": "^8.3.2",
-    "wait-port": "^0.2.9"
+    "cookie-parser": "^1.4.7",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.2",
+    "express-session": "^1.19.0",
+    "http-proxy-middleware": "^2.0.7",
+    "memorystore": "^1.6.8",
+    "node-schedule": "^2.1.1",
+    "portfinder": "^1.0.32",
+    "pug": "^3.0.3",
+    "uuid": "^11.1.1",
+    "wait-port": "^1.1.0"
   }
 }
