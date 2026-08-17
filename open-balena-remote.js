@@ -1,5 +1,9 @@
 // TO DO: replace balena-cli with direct https proxy
 
+// Fork changes (upstream: ob-community/open-balena-remote): single-hostname operation
+// behind a reverse proxy. Sessions are multiplexed via a random /s/<token>/ path prefix
+// instead of client-facing proxy ports (10000-10009 remain pod-internal). See README.
+
 const express = require("express");
 const URLSearchParams = require("url").URLSearchParams;
 const cookieParser = require("cookie-parser");
@@ -22,7 +26,8 @@ const PORT = 10000;
 const HOST = "0.0.0.0";
 const START_PROXY_PORT = 10001;
 const END_PROXY_PORT = 10009;
-const COOKIE_SECRET = "bFzjy5TSpypevdWljWspkAqxl8QQSTLG";
+// session cookie signing secret; override via COOKIE_SECRET env (deployment supplies a strong random value)
+const COOKIE_SECRET = process.env.COOKIE_SECRET || "bFzjy5TSpypevdWljWspkAqxl8QQSTLG";
 const COOKIE_PREFIX = "remote.";
 const ERROR_PATH = "/error.html";
 
@@ -66,6 +71,12 @@ const sessionParams = {
 
 var expressServers = {};
 var scheduledCleanups = {};
+// single-hostname session multiplexing: random per-session path token -> sessionID
+var pathTokenIndex = {};
+const PATH_TOKEN_REGEX = /^\/s\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(\/|$)/i;
+function stripPathTokenPrefix(path) {
+  return path.replace(/^\/s\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i, "");
+}
 
 // On initial call, open VPN tunnel to device, start server if necessary, set session variables and redirect
 async function initialRequestHandler (req, res, next) {
@@ -88,6 +99,9 @@ async function initialRequestHandler (req, res, next) {
           // determine proxy port to use
           sessionData.proxyPort = await getProxyPort(req.signedCookies);
           if (DEBUG) console.log("Setting proxy port to: " + sessionData.proxyPort);
+          // assign random path token for single-hostname multiplexing (no client-facing proxy port in iframe URL)
+          sessionData.pathToken = uuid.v4();
+          pathTokenIndex[sessionData.pathToken] = sessionID;
           await updateSession(sessionID, sessionData);
           // create unique session directory to hold balena token for this session
           sessionData.sessionDir = "/tmp/" + uuid.v1();
@@ -121,7 +135,7 @@ async function initialRequestHandler (req, res, next) {
           var portOpen = await waitPort({ host: "127.0.0.1", port: sessionData.tunnel.port, timeout: 10 * 1000 });
           if (!portOpen) { throw "Unable to open VPN tunnel" };
           if (DEBUG) console.log("Opened VPN tunnel from 127.0.0.1:" + sessionData.tunnel.port + " to remote device " + req.query.uuid + ":" + remotePort + " with PID " + sessionData.tunnel.pid);
-          var redirect = req.protocol + "://" + req.headers.host.split(":")[0] + ":" + sessionData.proxyPort;
+          var redirect = req.protocol + "://" + req.headers.host.split(":")[0] + "/s/" + sessionData.pathToken;
           // if necessary to start custom server to faciltate request, do so
           if (routes[req.query.service].serverCmd) {
             sessionData.server = { port: await portfinder.getPortPromise({ port: 30000, stopPort: 39999 }) };
@@ -187,6 +201,15 @@ const proxyMiddlewareConfig = {
   ws: true,
   router: async (req) => {
     if (DEBUG) console.log("Received proxy request at " + ( req.protocol ? req.protocol : "ws" ) + "://" + req.rawHeaders[(req.rawHeaders.indexOf("host") !== -1 ? req.rawHeaders.indexOf("host") : req.rawHeaders.indexOf("Host")) + 1] + req.url);
+    // resolve session via single-host path token (/s/<token>/...) when present; this is
+    // authoritative (works for both proxied HTTP and websocket upgrades, no port in Host header)
+    var pathTokenMatch = (req.url || "").match(PATH_TOKEN_REGEX);
+    if (pathTokenMatch) {
+      var pathTokenSessionID = pathTokenIndex[pathTokenMatch[1]];
+      var pathTokenSession = pathTokenSessionID ? await sessionStoreGet(pathTokenSessionID) : null;
+      if (DEBUG) console.log("Resolving session via path token " + pathTokenMatch[1] + " -> " + pathTokenSessionID);
+      req.session = { data: pathTokenSession ? pathTokenSession.data : null };
+    }
     // if no session tied to request (websocket), get session data from memorystore using http headers
     if (!req.session) {
       req.session = { data: await getSessionData(req.rawHeaders) };
@@ -216,7 +239,13 @@ const proxyMiddlewareConfig = {
     if (DEBUG) console.log("Proxying request to server " + route);
     return route;
   },
+  onProxyReq: (proxyReq, req, res, options) => {
+    // strip the single-host path token prefix so the target sees its native path
+    proxyReq.path = stripPathTokenPrefix(proxyReq.path);
+  },
   onProxyReqWs: (proxyReq, req, socket, options, head) => {
+    // strip the single-host path token prefix so the target sees its native path
+    proxyReq.path = stripPathTokenPrefix(proxyReq.path);
     if (!req.session.data) {
       // downgrade to HTTP request to be subsequently killed
       proxyReq.path = "";
@@ -378,6 +407,10 @@ async function cleanupSession() {
     var session = await sessionStoreGet(this.sessionID);
     if (session) {
       var sessionData = session.data;
+      // remove single-host path token index entry
+      if (sessionData && sessionData.pathToken && pathTokenIndex[sessionData.pathToken]) {
+        delete pathTokenIndex[sessionData.pathToken];
+      }
       // kill tunnel and server processes; ignore errors on killing (aready killed)
       try { await executeCommand(killCmd, {pid: sessionData.tunnel.pid}, {}, false); } catch {};
       if (sessionData.server) {

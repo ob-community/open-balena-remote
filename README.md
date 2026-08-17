@@ -28,6 +28,24 @@ Query string parameters:
 - `uuid` - device UUID to access (short form is acceptable)
 - `apiKey` - balena API key with permission to access requested device UUID
 
+## Fork changes (single-hostname operation)
+
+This fork (upstream: [ob-community/open-balena-remote](https://github.com/ob-community/open-balena-remote)) adds
+single-hostname operation behind a TLS-terminating reverse proxy, where only port 443 is exposed:
+
+- The iframe URL returned to the browser no longer embeds a per-session proxy port
+  (`https://host:1000X/ttyd/...`). Instead each session gets a random unguessable path token:
+  `https://host/s/<token>/ttyd/...`.
+- The session is resolved from that token for both HTTP requests and websocket upgrades
+  (`/s/<token>/` is stripped before proxying), so all traffic stays on one host:port.
+- The internal proxy-port pool (10000-10009) is unchanged but never needs external exposure.
+- Concurrent sessions keep full isolation (previously the port-less form multiplexed via the
+  `remote.10000` cookie only, which silently cross-connected a second concurrent session to
+  the first session's device tunnel).
+- `COOKIE_SECRET` is now read from the environment (falls back to the upstream default).
+
+No secrets are baked into the image; CI publishes it via the built-in `GITHUB_TOKEN` only.
+
 ## Credits
 
 - This project relies on [balena-cli](https://github.com/balena-io/balena-cli) to operate, many thanks to the balena team for developing such a useful and versatile tool
