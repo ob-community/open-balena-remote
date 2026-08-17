@@ -208,13 +208,17 @@ const proxyMiddlewareConfig = {
       var pathTokenSessionID = pathTokenIndex[pathTokenMatch[1]];
       var pathTokenSession = pathTokenSessionID ? await sessionStoreGet(pathTokenSessionID) : null;
       if (DEBUG) console.log("Resolving session via path token " + pathTokenMatch[1] + " -> " + pathTokenSessionID);
-      req.session = { data: pathTokenSession ? pathTokenSession.data : null };
+      // NOTE: do NOT overwrite req.session here — express-session >= 1.18 re-reads
+      // req.session.cookie.expires at header-write time (on-headers) and crashes
+      // with an uncaught TypeError if it's replaced by a plain object. Use a
+      // dedicated property for the proxy session data instead.
+      req.proxySession = { data: pathTokenSession ? pathTokenSession.data : null };
     }
     // if no session tied to request (websocket), get session data from memorystore using http headers
-    if (!req.session) {
-      req.session = { data: await getSessionData(req.rawHeaders) };
+    if (!req.proxySession) {
+      req.proxySession = { data: await getSessionData(req.rawHeaders) };
     }
-    if (!req.session.data) {
+    if (!req.proxySession.data) {
       if (req.protocol) {
         throw "Proxy called without a valid session";
       } else {
@@ -225,15 +229,15 @@ const proxyMiddlewareConfig = {
         return req.rawHeaders[originIndex + 1] ?? `http://${req.rawHeaders[hostIndex + 1] ?? "no-origin.com"}`;       
       }
     }
-    if (DEBUG) console.log("Proxy called with session data loaded:" + util.inspect(req.session.data));
-    var route = routes[req.session.data.activeService].route;
+    if (DEBUG) console.log("Proxy called with session data loaded:" + util.inspect(req.proxySession.data));
+    var route = routes[req.proxySession.data.activeService].route;
     // include protocol as needed
     route = route.replace(/protocol/gi, (matched) => {
-      return req.session.data[matched];
+      return req.proxySession.data[matched];
     });
     // include tunnel or server port as needed
     route = route.replace(/tunnel|server/gi, (matched) => {
-      return req.session.data[matched] ? req.session.data[matched].port : "";
+      return req.proxySession.data[matched] ? req.proxySession.data[matched].port : "";
     });
     // finally, route!
     if (DEBUG) console.log("Proxying request to server " + route);
@@ -246,7 +250,7 @@ const proxyMiddlewareConfig = {
   onProxyReqWs: (proxyReq, req, socket, options, head) => {
     // strip the single-host path token prefix so the target sees its native path
     proxyReq.path = stripPathTokenPrefix(proxyReq.path);
-    if (!req.session.data) {
+    if (!req.proxySession.data) {
       // downgrade to HTTP request to be subsequently killed
       proxyReq.path = "";
       proxyReq.removeHeader("Upgrade");
