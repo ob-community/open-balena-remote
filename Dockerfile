@@ -13,9 +13,14 @@ FROM debian:bullseye
 
 ARG DEBIAN_FRONTEND=noninteractive
 
-# Update nodejs version to 17.x
-RUN apt-get update && apt-get install -y curl && \
-  curl -sL https://deb.nodesource.com/setup_17.x | bash -
+# Node.js 20 LTS via NodeSource (new repo format). The old setup_17.x pipe-to-bash
+# script is deprecated and its baked-in keyring no longer matches NodeSource's
+# rotated signing key (NO_PUBKEY 1655A0AB68576280) which broke apt-get update;
+# Node 17 is EOL anyway.
+RUN apt-get update && apt-get install -y curl gnupg && \
+  curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /usr/share/keyrings/nodesource.gpg && \
+  echo "deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_20.x nodistro main" > /etc/apt/sources.list.d/nodesource.list && \
+  apt-get update
 
 # Install dependencies
 RUN apt-get update && apt-get install -y \
@@ -43,11 +48,12 @@ RUN curl -sSL https://github.com/balena-io/balena-cli/releases/download/v$BALENA
   mv balena-cli/* /usr/bin && \
   rm -rf balena-cli.zip balena-cli
 
-# Install websockify
-RUN mkdir -p /usr/share/websockify && \
-  git clone --quiet https://github.com/novnc/websockify.git /usr/share/websockify && \
-  cd /usr/share/websockify && \
-  python3 setup.py install
+# Install websockify from PyPI. The old git-clone + `python3 setup.py install`
+# easy-installs numpy/cffi from source and needs a C compiler this stage doesn't
+# have (upstream rot: worked when PyPI still served compatible prebuilt eggs).
+# The app only invokes the console script /usr/local/bin/websockify.
+RUN apt-get update && apt-get install -y python3-pip && \
+  pip3 install --no-cache-dir websockify
 
 # Install novnc
 RUN mkdir -p /usr/share/novnc_root/novnc && \
