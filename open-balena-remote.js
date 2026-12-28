@@ -339,11 +339,21 @@ const proxyMiddlewareConfig = {
       if (req.protocol) {
         throw "Proxy called without a valid session";
       } else {
-        // if no session, return origin or host header as default origin
-        const originIndex = [req.rawHeaders.indexOf("origin"), req.rawHeaders.indexOf("Origin")].find(i => i !== -1);
-        const hostIndex = [req.rawHeaders.indexOf("host"), req.rawHeaders.indexOf("Host")].find(i => i !== -1);
-        // if no origin or host header, return default origin to avoid unhandled exception
-        return req.rawHeaders[originIndex + 1] ?? `http://${req.rawHeaders[hostIndex + 1] ?? "no-origin.com"}`;       
+        // Raw websocket upgrade without a valid session. http-proxy-middleware's
+        // upgrade handler (handleUpgrade) has no try/catch around the router —
+        // throwing here would surface as an unhandled promise rejection and crash
+        // the process (Node >=15 default --unhandled-rejections=throw). Return a
+        // hardcoded black-hole target instead: the outbound connection to
+        // 127.0.0.1:1 is refused instantly (port 1 is privileged and the container
+        // runs as non-root, so nothing can listen on it) and http-proxy closes the
+        // client socket via its default error handler.
+        // CRITICAL: never reflect attacker-supplied Origin/Host headers here —
+        // that was an unauthenticated SSRF into the pod's network, letting an
+        // external attacker pivot to internal-only hosts (ARTEX finding F101,
+        // task 14). The previous onProxyReqWs "downgrade" did not prevent it:
+        // http-proxy establishes the outbound TCP connection before proxyReqWs
+        // fires, so the SSRF had already happened at the network level.
+        return "http://127.0.0.1:1";
       }
     }
     if (DEBUG) console.log("Proxy called with session data loaded:" + util.inspect(req.proxySession.data));

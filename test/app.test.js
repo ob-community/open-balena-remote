@@ -11,6 +11,8 @@ const test = require('node:test');
 const assert = require('node:assert');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
+const net = require('node:net');
+const http = require('node:http');
 const path = require('node:path');
 
 const REPO = path.join(__dirname, '..');
@@ -256,4 +258,90 @@ test('proxy request with unknown path token does not leak a session and errors o
   const r = await get('/s/00000000-0000-4000-8000-000000000000/ttyd/');
   assert.ok(r.status >= 400, 'status ' + r.status);
   assert.ok(r.body.length < 100000);
+});
+
+// ---------------------------------------------------------------------------
+// REGRESSION: ARTEX F101 — unauthenticated SSRF via WS-upgrade Origin/Host
+// ---------------------------------------------------------------------------
+// A raw websocket upgrade request bypasses the express middleware chain, so
+// req.protocol is undefined inside the proxy router. The old code fell back to
+// reflecting the attacker-supplied Origin (or Host) header as the upstream
+// target, making the pod connect to an arbitrary host:port and relay the
+// response — an unauthenticated SSRF / internal-network pivot.
+//
+// These tests start a canary HTTP server (simulating an internal-only host),
+// send raw WS-upgrade requests with the canary address in Origin/Host, and
+// assert the canary never receives a connection.
+
+function rawWsUpgrade({ port, origin, host }) {
+  return new Promise((resolve) => {
+    const sock = net.connect(port, '127.0.0.1');
+    let received = Buffer.alloc(0);
+    let closed = false;
+    sock.on('connect', () => {
+      const lines = [
+        'GET /wstest HTTP/1.1',
+        `Host: ${host || `127.0.0.1:${port}`}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+        'Sec-WebSocket-Version: 13',
+      ];
+      if (origin) lines.push(`Origin: ${origin}`);
+      sock.write(lines.join('\r\n') + '\r\n\r\n');
+    });
+    sock.on('data', (d) => { received = Buffer.concat([received, d]); });
+    sock.on('close', () => { closed = true; resolve({ received, closed }); });
+    sock.on('error', () => { /* ECONNRESET etc. — resolve on close */ });
+    // safety: resolve after 5s even if the socket hangs
+    setTimeout(() => { sock.destroy(); resolve({ received, closed }); }, 5000);
+  });
+}
+
+test('REGRESSION F101: WS-upgrade with attacker Origin must not reach the Origin target', async () => {
+  // canary = simulated internal-only host; records every TCP connection
+  let canaryHits = 0;
+  const canary = http.createServer((req, res) => { res.end('canary'); });
+  canary.on('connection', () => { canaryHits++; });
+  await new Promise((r) => canary.listen(0, '127.0.0.1', r));
+  const canaryPort = canary.address().port;
+
+  const result = await rawWsUpgrade({
+    port: TEST_PORT,
+    origin: `http://127.0.0.1:${canaryPort}`,
+  });
+
+  // give any stray outbound connection a moment to arrive
+  await new Promise((r) => setTimeout(r, 500));
+  canary.close();
+
+  assert.equal(canaryHits, 0, 'canary must never receive a TCP connection — SSRF blocked');
+  assert.ok(result.closed, 'client socket must be closed, not left hanging');
+});
+
+test('REGRESSION F101: WS-upgrade with attacker Host must not reach the Host target', async () => {
+  let canaryHits = 0;
+  const canary = http.createServer((req, res) => { res.end('canary'); });
+  canary.on('connection', () => { canaryHits++; });
+  await new Promise((r) => canary.listen(0, '127.0.0.1', r));
+  const canaryPort = canary.address().port;
+
+  // no Origin header — old code fell back to the Host header as target
+  const result = await rawWsUpgrade({
+    port: TEST_PORT,
+    host: `127.0.0.1:${canaryPort}`,
+  });
+
+  await new Promise((r) => setTimeout(r, 500));
+  canary.close();
+
+  assert.equal(canaryHits, 0, 'canary must never receive a TCP connection — SSRF blocked');
+  assert.ok(result.closed, 'client socket must be closed, not left hanging');
+});
+
+test('REGRESSION F101: WS-upgrade with neither Origin nor Host must not crash the server', async () => {
+  const result = await rawWsUpgrade({ port: TEST_PORT, origin: null, host: null });
+  // server must still be alive and responding after the malformed upgrade
+  const r = await get('/error.html');
+  assert.equal(r.status, 200, 'server alive after unauthenticated WS upgrade');
 });
