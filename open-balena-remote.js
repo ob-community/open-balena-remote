@@ -192,15 +192,23 @@ const proxyMiddlewareConfig = {
       req.session = { data: await getSessionData(req.rawHeaders) };
     }
     if (!req.session.data) {
-      if (req.protocol) {
-        throw "Proxy called without a valid session";
-      } else {
-        // if no session, return origin or host header as default origin
-        const originIndex = [req.rawHeaders.indexOf("origin"), req.rawHeaders.indexOf("Origin")].find(i => i !== -1);
-        const hostIndex = [req.rawHeaders.indexOf("host"), req.rawHeaders.indexOf("Host")].find(i => i !== -1);
-        // if no origin or host header, return default origin to avoid unhandled exception
-        return req.rawHeaders[originIndex + 1] ?? `http://${req.rawHeaders[hostIndex + 1] ?? "no-origin.com"}`;       
-      }
+      // Reject all unauthenticated requests — both plain HTTP and raw
+      // websocket upgrades. Never reflect attacker-supplied Origin/Host
+      // headers as the upstream target: that allowed an unauthenticated
+      // attacker to make the server connect to an arbitrary host:port
+      // and relay the response back (SSRF / internal network pivot).
+      //
+      // The previous code returned the Origin (or Host) header here for
+      // WS upgrades (where req.protocol is undefined). http-proxy establishes
+      // the outbound TCP connection before onProxyReqWs fires, so the
+      // downgrade mitigation in onProxyReqWs did not prevent the connection.
+      //
+      // Safe to throw for WS upgrades because http-proxy-middleware >= 2.0.12
+      // wraps the router call in try/catch inside handleUpgrade — the error
+      // is emitted as a proxy 'error' event and the client socket is destroyed.
+      // On HPM < 2.0.12 a throw here would become an unhandled promise
+      // rejection and crash the process; package.json pins >= 2.0.12.
+      throw "Proxy called without a valid session";
     }
     if (DEBUG) console.log("Proxy called with session data loaded:" + util.inspect(req.session.data));
     var route = routes[req.session.data.activeService].route;
