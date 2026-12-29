@@ -255,15 +255,27 @@ async function executeCommand(cmd, params, envs, background) {
 
 // Helper function to get session data from request headers (needed for websocket connections)
 async function getSessionData(reqHeaders) {
+  // rawHeaders is a flat [name, value, ...] list — guard every access: missing or
+  // malformed headers must resolve to "no session" (null), never an exception.
+  if (!Array.isArray(reqHeaders) || reqHeaders.length === 0) return null;
   var cookies = {};
   var cookieHeaderIdx = reqHeaders.indexOf("cookie") !== -1 ? reqHeaders.indexOf("cookie") : reqHeaders.indexOf("Cookie");
-  decodeURIComponent(reqHeaders[cookieHeaderIdx + 1]).split(';').forEach(function(cookie) {
+  if (cookieHeaderIdx === -1) return null; // no Cookie header — no session cookie to resolve
+  var cookieHeaderValue;
+  try {
+    cookieHeaderValue = decodeURIComponent(reqHeaders[cookieHeaderIdx + 1]);
+  } catch (err) {
+    return null; // malformed percent-encoding — treat as no valid cookie, not an exception
+  }
+  cookieHeaderValue.split(';').forEach(function(cookie) {
     var parts = cookie.match(/(.*?)=(.*)$/)
     if (parts) { cookies[ parts[1].trim() ] = (parts[2] || '').trim() };
   });
   // parse port from headers
   var hostHeaderIdx = reqHeaders.indexOf("host") !== -1 ? reqHeaders.indexOf("host") : reqHeaders.indexOf("Host");
+  if (hostHeaderIdx === -1) return null; // no Host header — cannot resolve a session
   var host = reqHeaders[hostHeaderIdx + 1];
+  if (typeof host !== "string") return null; // valueless Host entry
   var port = host.includes(":") ? host.split(":")[1] : PORT;
   // decrypt cookie being used by current server into session ID
   var sessionID = cookieParser.signedCookie(cookies[COOKIE_PREFIX + port], sessionParams.secret);
@@ -401,15 +413,20 @@ async function cleanupSession() {
   }
 }
 
-startProxy(PORT, true);
-var i = START_PROXY_PORT;
-while (i <= END_PROXY_PORT) { startProxy(i++, false); };
+if (require.main === module) {
+  startProxy(PORT, true);
+  var i = START_PROXY_PORT;
+  while (i <= END_PROXY_PORT) { startProxy(i++, false); };
 
-// handle possible memory leak per https://github.com/nodejs/node/issues/42154
-process.on('uncaughtException', (error, origin) => {
-  if (error?.code === 'ECONNRESET') return;
-  console.error('UNCAUGHT EXCEPTION');
-  console.error(error);
-  console.error(origin);
-  process.exit(1);
-});
+  // handle possible memory leak per https://github.com/nodejs/node/issues/42154
+  process.on('uncaughtException', (error, origin) => {
+    if (error?.code === 'ECONNRESET') return;
+    console.error('UNCAUGHT EXCEPTION');
+    console.error(error);
+    console.error(origin);
+    process.exit(1);
+  });
+}
+
+// exported for tests; requiring this module must not start listeners
+module.exports = { getSessionData };

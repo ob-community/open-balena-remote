@@ -5,7 +5,8 @@
   "author": "David Caputo <dcaput@harmoni.io>",
   "main": "open-balena-remote.js",
   "scripts": {
-    "start": "node open-balena-remote.js"
+    "start": "node open-balena-remote.js",
+    "test": "node --test"
   },
   "dependencies": {
     "cookie-parser": "^1.4.6",
